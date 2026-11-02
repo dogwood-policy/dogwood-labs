@@ -1,0 +1,938 @@
+"""Tests for the stateless disambiguation service."""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+MVP_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = MVP_ROOT / "src"
+sys.path.insert(0, str(SRC_ROOT))
+
+from dogwood_disambiguator.contracts import (  # noqa: E402
+    ContractError,
+    validate_edited_values,
+    validate_tool_result,
+)
+from dogwood_disambiguator.model_client import (  # noqa: E402
+    BedrockModelClient,
+    FixtureModelClient,
+)
+from dogwood_disambiguator.service import DisambiguationService  # noqa: E402
+
+
+EXAMPLE_ROOT = MVP_ROOT / "examples" / "refund-policy"
+
+
+class DisambiguationServiceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.service = DisambiguationService(FixtureModelClient())
+        self.schema = (EXAMPLE_ROOT / "schema.cedarschema").read_text()
+        self.manager_policy = (
+            EXAMPLE_ROOT / "dogwood-policies" / "manager-approval.dw"
+        ).read_text()
+        self.initial_policy = """
+@id("finance-low-risk-refund")
+permit (
+    principal,
+    action == RefundService::Action::"Refund",
+    resource
+)
+when {
+    principal.hasTag("role") &&
+    principal.getTag("role") == "Finance" &&
+    context.input.fraud_risk == "LOW"
+};
+""".strip()
+        self.final_policy = self.initial_policy
+
+    def context(
+        self,
+        policy: str = (
+            "Users with the Finance role may issue low-risk refunds."
+        ),
+        *,
+        label: str = "Ambiguous",
+    ) -> dict:
+        return {
+            "policy_id": "finance-low-risk-refund",
+            "natural_language_policy": policy,
+            "schema": {"action_schema": self.schema},
+            "existing_policies": [self.manager_policy],
+            "classification": {
+                "label": label,
+                "rationale": "low-risk maps to multiple schema fields",
+            },
+            "decision_record": {"version": 1, "decisions": []},
+            "request_id": "test-request",
+        }
+
+    def test_generate_clarification_returns_three_grounded_options(self) -> None:
+        result = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        self.assertEqual(result["status"], "needs_user_input")
+        question = result["question"]
+        self.assertEqual(question["id"], "meaning-of-low-risk")
+        self.assertEqual(len(question["candidates"]), 3)
+        self.assertEqual(
+            {candidate["id"] for candidate in question["candidates"]},
+            {"amount-threshold", "fraud-risk", "both"},
+        )
+        fraud = next(
+            candidate
+            for candidate in question["candidates"]
+            if candidate["id"] == "fraud-risk"
+        )
+        self.assertIn(
+            "context.input.fraud_risk",
+            fraud["schema_elements"]["attributes"],
+        )
+        amount = next(
+            candidate
+            for candidate in question["candidates"]
+            if candidate["id"] == "amount-threshold"
+        )
+        self.assertEqual(
+            amount["editable_values"][0]["suggested_value"], "500"
+        )
+
+    def test_schema_elements_allow_empty_string_literal(self) -> None:
+        result = FixtureModelClient().generate_structured(
+            "generate_clarification", {"context": self.context()}
+        )
+        result["question"]["candidates"][0]["schema_elements"]["values"] = [
+            ""
+        ]
+
+        validate_tool_result("generate_clarification", result)
+
+    def test_generate_requires_ambiguous_classification(self) -> None:
+        with self.assertRaisesRegex(ContractError, "Ambiguous"):
+            self.service.call_tool(
+                "generate_clarification",
+                {"context": self.context(label="Translatable")},
+            )
+
+    def test_unseen_ambiguity_type_uses_generic_path(self) -> None:
+        context = self.context()
+        context["classification"]["rationale"] = (
+            "The relationship between delegated principals is unclear."
+        )
+
+        result = self.service.call_tool(
+            "generate_clarification", {"context": context}
+        )
+
+        self.assertEqual(result["status"], "needs_user_input")
+        self.assertNotIn("quality_metadata", result)
+
+    def test_generate_request_includes_schema_coverage_hints(self) -> None:
+        hints = self.service._coverage_hints(self.context())
+
+        self.assertIn("Refund", hints["declared_actions"])
+        self.assertEqual(hints["declared_event_kinds"], [])
+
+    def test_action_candidate_review_can_request_one_repair(self) -> None:
+        class ReviewingModel:
+            def __init__(inner_self):
+                inner_self.generation_requests = []
+
+            def generate_structured(inner_self, operation, request):
+                inner_self.generation_requests.append(request)
+                return FixtureModelClient().generate_structured(
+                    operation, request
+                )
+
+            def review_candidate_coverage(inner_self, request):
+                return {
+                    "status": "needs_revision",
+                    "missing_interpretations": [
+                        {
+                            "label": "Refund only",
+                            "actions": ["Refund"],
+                            "reason": "The action needs a standalone option.",
+                        }
+                    ],
+                    "problems": [
+                        "A plausible action appears only in a broader set."
+                    ],
+                    "prompt_version": "candidate-coverage-review-v1",
+                    "model_attempts": 1,
+                    "model_usage": {
+                        "inputTokens": 100,
+                        "outputTokens": 50,
+                    },
+                    "stop_reason": "end_turn",
+                }
+
+        model = ReviewingModel()
+        service = DisambiguationService(model)
+        context = self.context()
+        context["classification"]["rationale"] = (
+            "The requirement may refer to multiple schema actions."
+        )
+
+        result = service.call_tool(
+            "generate_clarification", {"context": context}
+        )
+
+        self.assertEqual(result["status"], "needs_user_input")
+        self.assertEqual(len(model.generation_requests), 2)
+        self.assertIn(
+            "candidate_coverage_review", model.generation_requests[1]
+        )
+        self.assertEqual(
+            result["quality_metadata"]["generation_passes"], 2
+        )
+        self.assertEqual(len(result["pipeline_calls"]), 3)
+
+    def test_resolve_selected_candidate_returns_clarified_nl(self) -> None:
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        result = self.service.call_tool(
+            "resolve_clarification",
+            {
+                "context": self.context(),
+                "question": clarification["question"],
+                "answer": {
+                    "question_id": "meaning-of-low-risk",
+                    "selected_candidate_id": "fraud-risk",
+                },
+            },
+        )
+
+        self.assertEqual(result["status"], "resolved")
+        self.assertIn(
+            "fraud-risk assessment is LOW",
+            result["clarified_natural_language_policy"],
+        )
+        self.assertEqual(result["next_action"], "reclassify")
+
+    def test_resolve_accepts_custom_answer(self) -> None:
+        custom = (
+            "Users with the Finance role may issue refunds whose amount is "
+            "at most $750."
+        )
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        result = self.service.call_tool(
+            "resolve_clarification",
+            {
+                "context": self.context(),
+                "question": clarification["question"],
+                "answer": {
+                    "question_id": "meaning-of-low-risk",
+                    "answer_text": custom,
+                },
+            },
+        )
+
+        self.assertEqual(
+            result["clarified_natural_language_policy"], custom
+        )
+        self.assertEqual(
+            result["applied_decisions"],
+            ["meaning-of-low-risk=custom"],
+        )
+
+    def test_answer_text_edits_selected_suggestion(self) -> None:
+        edited = (
+            "Users with the Finance role may issue refunds whose amount is "
+            "at most $750."
+        )
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        result = self.service.call_tool(
+            "resolve_clarification",
+            {
+                "context": self.context(),
+                "question": clarification["question"],
+                "answer": {
+                    "question_id": "meaning-of-low-risk",
+                    "selected_candidate_id": "amount-threshold",
+                    "answer_text": edited,
+                },
+            },
+        )
+
+        self.assertEqual(result["clarified_natural_language_policy"], edited)
+        self.assertEqual(
+            result["applied_decisions"],
+            ["meaning-of-low-risk=amount-threshold:modified"],
+        )
+
+    def test_structured_value_edit_updates_selected_candidate(self) -> None:
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        result = self.service.call_tool(
+            "resolve_clarification",
+            {
+                "context": self.context(),
+                "question": clarification["question"],
+                "answer": {
+                    "question_id": "meaning-of-low-risk",
+                    "selected_candidate_id": "amount-threshold",
+                    "edited_values": [
+                        {
+                            "name": "refund_amount_limit",
+                            "value": "750",
+                            "unit": "USD",
+                        }
+                    ],
+                },
+            },
+        )
+
+        self.assertEqual(result["status"], "resolved")
+        self.assertIn("$750", result["clarified_natural_language_policy"])
+        self.assertEqual(
+            result["applied_decisions"],
+            ["meaning-of-low-risk=amount-threshold:modified"],
+        )
+
+    def test_structured_value_edit_rejects_unknown_name(self) -> None:
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        with self.assertRaisesRegex(ContractError, "not editable"):
+            self.service.call_tool(
+                "resolve_clarification",
+                {
+                    "context": self.context(),
+                    "question": clarification["question"],
+                    "answer": {
+                        "question_id": "meaning-of-low-risk",
+                        "selected_candidate_id": "amount-threshold",
+                        "edited_values": [
+                            {"name": "invented_limit", "value": "750"}
+                        ],
+                    },
+                },
+            )
+
+    def test_structured_value_edit_validates_declared_type(self) -> None:
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        with self.assertRaisesRegex(ContractError, "must be an integer"):
+            self.service.call_tool(
+                "resolve_clarification",
+                {
+                    "context": self.context(),
+                    "question": clarification["question"],
+                    "answer": {
+                        "question_id": "meaning-of-low-risk",
+                        "selected_candidate_id": "amount-threshold",
+                        "edited_values": [
+                            {
+                                "name": "refund_amount_limit",
+                                "value": "750.5",
+                            }
+                        ],
+                    },
+                },
+            )
+
+    def test_duration_edit_can_change_magnitude_and_unit(self) -> None:
+        edited = validate_edited_values(
+            [{"name": "recency_window", "value": "12", "unit": "hours"}],
+            "answer.edited_values",
+            [
+                {
+                    "name": "recency_window",
+                    "suggested_value": "30",
+                    "value_type": "duration",
+                    "unit": "days",
+                    "suggestion_basis": "Tentative.",
+                }
+            ],
+        )
+
+        self.assertEqual(
+            edited,
+            [{"name": "recency_window", "value": "12", "unit": "hours"}],
+        )
+
+    def test_structured_value_edit_cannot_mix_with_answer_text(self) -> None:
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        with self.assertRaisesRegex(ContractError, "cannot be combined"):
+            self.service.call_tool(
+                "resolve_clarification",
+                {
+                    "context": self.context(),
+                    "question": clarification["question"],
+                    "answer": {
+                        "question_id": "meaning-of-low-risk",
+                        "selected_candidate_id": "amount-threshold",
+                        "edited_values": [
+                            {
+                                "name": "refund_amount_limit",
+                                "value": "750",
+                            }
+                        ],
+                        "answer_text": "Use a custom policy.",
+                    },
+                },
+            )
+
+    def test_conflict_analysis_detects_manager_interaction(self) -> None:
+        result = self.service.call_tool(
+            "analyze_conflicts",
+            {
+                "policy_id": "finance-low-risk-refund",
+                "source_natural_language_policy": (
+                    "Users with the Finance role may issue refunds whose "
+                    "fraud-risk assessment is LOW."
+                ),
+                "validated_dogwood_policy": self.initial_policy,
+                "existing_policies": [self.manager_policy],
+                "schema": {"action_schema": self.schema},
+                "decision_record": {"version": 1, "decisions": []},
+            },
+        )
+
+        self.assertEqual(result["status"], "needs_user_input")
+        self.assertEqual(
+            result["question"]["id"], "manager-approval-conflict"
+        )
+
+    def test_resolved_final_policy_has_no_fixture_conflict(self) -> None:
+        result = self.service.call_tool(
+            "analyze_conflicts",
+            {
+                "policy_id": "finance-low-risk-refund",
+                "source_natural_language_policy": (
+                    "Users with the Finance role may issue refunds whose "
+                    "fraud-risk assessment is LOW. The existing Manager-role "
+                    "requirement continues to apply to refunds above $1,000."
+                ),
+                "validated_dogwood_policy": self.final_policy,
+                "existing_policies": [self.manager_policy],
+                "schema": {"action_schema": self.schema},
+                "decision_record": {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "question_id": "manager-approval-conflict",
+                            "selected_candidate_id": (
+                                "preserve-manager-approval"
+                            ),
+                        }
+                    ],
+                },
+            },
+        )
+
+        self.assertEqual(result["status"], "no_conflict")
+
+    def test_resolve_rejects_candidate_not_in_question(self) -> None:
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        with self.assertRaisesRegex(ContractError, "not present"):
+            self.service.call_tool(
+                "resolve_clarification",
+                {
+                    "context": self.context(),
+                    "question": clarification["question"],
+                    "answer": {
+                        "question_id": "meaning-of-low-risk",
+                        "selected_candidate_id": "invented-option",
+                    },
+                },
+            )
+
+    def test_resolve_rejects_mismatched_question_id(self) -> None:
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        with self.assertRaisesRegex(ContractError, "must match"):
+            self.service.call_tool(
+                "resolve_clarification",
+                {
+                    "context": self.context(),
+                    "question": clarification["question"],
+                    "answer": {
+                        "question_id": "different-question",
+                        "selected_candidate_id": "fraud-risk",
+                    },
+                },
+            )
+
+    def test_missing_action_schema_is_rejected(self) -> None:
+        context = self.context()
+        context["schema"] = {}
+        with self.assertRaisesRegex(ContractError, "action_schema"):
+            self.service.call_tool(
+                "generate_clarification", {"context": context}
+            )
+
+    def test_full_refund_decision_flow(self) -> None:
+        clarification = self.service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        self.assertEqual(clarification["status"], "needs_user_input")
+
+        resolved = self.service.call_tool(
+            "resolve_clarification",
+            {
+                "context": self.context(),
+                "question": clarification["question"],
+                "answer": {
+                    "question_id": clarification["question"]["id"],
+                    "selected_candidate_id": "fraud-risk",
+                },
+            },
+        )
+        self.assertEqual(resolved["status"], "resolved")
+
+        conflict = self.service.call_tool(
+            "analyze_conflicts",
+            {
+                "policy_id": "finance-low-risk-refund",
+                "source_natural_language_policy": resolved[
+                    "clarified_natural_language_policy"
+                ],
+                "validated_dogwood_policy": self.initial_policy,
+                "existing_policies": [self.manager_policy],
+                "schema": {"action_schema": self.schema},
+                "decision_record": {"version": 1, "decisions": []},
+            },
+        )
+        self.assertEqual(conflict["status"], "needs_user_input")
+
+        resolution = self.service.call_tool(
+            "resolve_clarification",
+            {
+                "context": self.context(
+                    resolved["clarified_natural_language_policy"],
+                    label="Translatable",
+                ),
+                "question": conflict["question"],
+                "answer": {
+                    "question_id": conflict["question"]["id"],
+                    "selected_candidate_id": "preserve-manager-approval",
+                },
+            },
+        )
+        self.assertIn(
+            "continues to apply",
+            resolution["clarified_natural_language_policy"],
+        )
+        self.assertEqual(resolution["next_action"], "recheck_conflicts")
+
+        final = self.service.call_tool(
+            "analyze_conflicts",
+            {
+                "policy_id": "finance-low-risk-refund",
+                "source_natural_language_policy": resolution[
+                    "clarified_natural_language_policy"
+                ],
+                "validated_dogwood_policy": self.final_policy,
+                "existing_policies": [self.manager_policy],
+                "schema": {"action_schema": self.schema},
+                "decision_record": {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "question_id": "manager-approval-conflict",
+                            "selected_candidate_id": (
+                                "preserve-manager-approval"
+                            ),
+                        }
+                    ],
+                },
+            },
+        )
+        self.assertEqual(final["status"], "no_conflict")
+
+    def test_malformed_model_output_becomes_server_error(self) -> None:
+        class BrokenModel:
+            def generate_structured(self, operation, request):
+                return {
+                    "status": "needs_user_input",
+                    "prompt_version": "broken-v1",
+                }
+
+        service = DisambiguationService(BrokenModel())
+        result = service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["code"], "model_contract_error")
+
+    def test_empty_candidate_list_becomes_server_error(self) -> None:
+        class EmptyCandidateModel:
+            def generate_structured(self, operation, request):
+                return {
+                    "status": "needs_user_input",
+                    "question": {
+                        "id": "missing-value",
+                        "kind": "ambiguity",
+                        "text": "What value should be used?",
+                        "candidates": [],
+                        "allow_modified_answer": True,
+                        "expected_answer": "candidate id or edited value",
+                    },
+                    "prompt_version": "empty-v1",
+                }
+
+        service = DisambiguationService(EmptyCandidateModel())
+        result = service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["code"], "model_contract_error")
+
+    def test_duplicate_candidate_meanings_become_server_error(self) -> None:
+        class DuplicateCandidateModel:
+            def generate_structured(inner_self, operation, request):
+                result = FixtureModelClient().generate_structured(
+                    operation, request
+                )
+                first = result["question"]["candidates"][0]
+                second = result["question"]["candidates"][1]
+                second["interpretation"] = first["interpretation"]
+                second["clarified_nl_policy"] = first[
+                    "clarified_nl_policy"
+                ]
+                return result
+
+        service = DisambiguationService(DuplicateCandidateModel())
+        result = service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["code"], "model_contract_error")
+        self.assertIn("distinct", result["message"])
+
+    def test_overlong_candidate_text_becomes_server_error(self) -> None:
+        class OverlongCandidateModel:
+            def generate_structured(inner_self, operation, request):
+                result = FixtureModelClient().generate_structured(
+                    operation, request
+                )
+                result["question"]["candidates"][0]["interpretation"] = (
+                    "x" * 1201
+                )
+                return result
+
+        service = DisambiguationService(OverlongCandidateModel())
+        result = service.call_tool(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["code"], "model_contract_error")
+        self.assertIn("at most 1200", result["message"])
+
+    def test_bedrock_non_retryable_error_exposes_safe_detail(self) -> None:
+        class FakeBedrockError(Exception):
+            response = {
+                "Error": {
+                    "Code": "ValidationException",
+                    "Message": "The model identifier is invalid.",
+                }
+            }
+
+        class RejectingClient:
+            calls = 0
+
+            def converse(self, **kwargs):
+                self.calls += 1
+                raise FakeBedrockError()
+
+        client = object.__new__(BedrockModelClient)
+        client.model_id = "test-model"
+        client.region = "us-test-1"
+        client.max_tokens = 100
+        client.temperature = 0.0
+        client.max_retries = 2
+        client.reasoning_effort = "low"
+        client.client = RejectingClient()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "ValidationException: The model identifier is invalid",
+        ):
+            client.generate_structured(
+                "generate_clarification", {"context": {}}
+            )
+        self.assertEqual(client.client.calls, 1)
+
+    def test_bedrock_omits_temperature_by_default(self) -> None:
+        client = object.__new__(BedrockModelClient)
+        client.max_tokens = 4096
+        client.temperature = None
+
+        self.assertEqual(client._inference_config(), {"maxTokens": 4096})
+
+    def test_bedrock_normalizes_value_type_unit_alias(self) -> None:
+        result = {
+            "question": {
+                "candidates": [
+                    {
+                        "editable_values": [
+                            {
+                                "name": "investment_horizon",
+                                "suggested_value": "730",
+                                "value_type": "days",
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+
+        normalizations = BedrockModelClient._normalize_editable_value_types(
+            result
+        )
+
+        editable = result["question"]["candidates"][0]["editable_values"][0]
+        self.assertEqual(editable["value_type"], "integer")
+        self.assertEqual(editable["unit"], "days")
+        self.assertEqual(len(normalizations), 1)
+
+    def test_bedrock_normalizes_mechanical_conflict_fields(self) -> None:
+        result = {
+            "status": "needs_user_input",
+            "finding": {
+                "kind": "blocked_exception",
+                "description": "An existing restriction blocks the exception.",
+                "affected_existing_policy_ids": ["existing-a"],
+            },
+            "question": {
+                "id": "",
+                "kind": "ambiguity",
+                "text": "Which policy should take precedence",
+                "candidates": [
+                    {
+                        "id": "",
+                        "label": "Keep restriction",
+                        "interpretation": (
+                            "Keep the existing restriction and narrow the "
+                            "candidate."
+                        ),
+                        "clarified_nl_policy": (
+                            "Allow the action except where the existing "
+                            "restriction applies."
+                        ),
+                        "schema_elements": {
+                            "attributes": [],
+                            "actions": ["Action"],
+                            "values": [],
+                        },
+                    },
+                    {
+                        "id": "",
+                        "label": "Honor exception",
+                        "interpretation": (
+                            "Revise the existing restriction to honor the "
+                            "explicit exception."
+                        ),
+                        "clarified_nl_policy": (
+                            "Allow the action even where the current "
+                            "restriction applies."
+                        ),
+                        "schema_elements": {
+                            "attributes": [],
+                            "actions": ["Action"],
+                            "values": [],
+                        },
+                    },
+                ],
+                "allow_modified_answer": False,
+                "expected_answer": "",
+            },
+            "prompt_version": "conflict-analysis-v4",
+        }
+
+        normalizations = BedrockModelClient._normalize_conflict_result(
+            result,
+            {"request_id": "Family A / Case 1"},
+        )
+
+        question = result["question"]
+        self.assertEqual(
+            question["id"],
+            "family-a-case-1-conflict-resolution",
+        )
+        self.assertEqual(question["kind"], "conflict")
+        self.assertTrue(question["text"].endswith("?"))
+        self.assertTrue(question["allow_modified_answer"])
+        self.assertEqual(
+            question["expected_answer"],
+            "candidate id or replacement resolution",
+        )
+        self.assertEqual(
+            [candidate["id"] for candidate in question["candidates"]],
+            ["resolution-1", "resolution-2"],
+        )
+        self.assertEqual(
+            [
+                candidate["editable_values"]
+                for candidate in question["candidates"]
+            ],
+            [[], []],
+        )
+        self.assertGreaterEqual(len(normalizations), 8)
+        validate_tool_result("analyze_conflicts", result)
+
+    def test_bedrock_retries_with_contract_validation_feedback(self) -> None:
+        valid_result = FixtureModelClient().generate_structured(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        class RepairingClient:
+            def __init__(inner_self):
+                inner_self.calls = []
+                inner_self.responses = [
+                    {"output": {"message": {"content": [{"text": "{}"}]}}},
+                    {
+                        "output": {
+                            "message": {
+                                "content": [
+                                    {"text": json.dumps(valid_result)}
+                                ]
+                            }
+                        }
+                    },
+                ]
+
+            def converse(inner_self, **kwargs):
+                inner_self.calls.append(kwargs)
+                return inner_self.responses.pop(0)
+
+        client = object.__new__(BedrockModelClient)
+        client.model_id = "test-model"
+        client.region = "us-test-1"
+        client.max_tokens = 4096
+        client.temperature = None
+        client.max_retries = 1
+        client.reasoning_effort = "low"
+        client.client = RepairingClient()
+
+        with patch("dogwood_disambiguator.model_client.time.sleep"):
+            result = client.generate_structured(
+                "generate_clarification", {"context": self.context()}
+            )
+
+        self.assertEqual(result["status"], "needs_user_input")
+        self.assertEqual(len(client.client.calls), 2)
+        self.assertEqual(result["model_attempts"], 2)
+        self.assertEqual(
+            client.client.calls[0]["additionalModelRequestFields"],
+            {
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "low"},
+            },
+        )
+        retry_text = client.client.calls[1]["messages"][0]["content"][0][
+            "text"
+        ]
+        self.assertIn("failed output validation", retry_text)
+        self.assertIn("tool result.status", retry_text)
+
+    def test_bedrock_retries_truncated_output_with_concise_feedback(self) -> None:
+        valid_result = FixtureModelClient().generate_structured(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        class TruncatingClient:
+            def __init__(inner_self):
+                inner_self.calls = []
+                inner_self.responses = [
+                    {
+                        "stopReason": "max_tokens",
+                        "usage": {"inputTokens": 100, "outputTokens": 4096},
+                        "output": {
+                            "message": {
+                                "content": [{"text": '{"status":"needs'}]
+                            }
+                        },
+                    },
+                    {
+                        "stopReason": "end_turn",
+                        "usage": {"inputTokens": 120, "outputTokens": 800},
+                        "output": {
+                            "message": {
+                                "content": [
+                                    {"text": json.dumps(valid_result)}
+                                ]
+                            }
+                        },
+                    },
+                ]
+
+            def converse(inner_self, **kwargs):
+                inner_self.calls.append(kwargs)
+                return inner_self.responses.pop(0)
+
+        client = object.__new__(BedrockModelClient)
+        client.model_id = "test-model"
+        client.region = "us-test-1"
+        client.max_tokens = 4096
+        client.temperature = None
+        client.max_retries = 1
+        client.reasoning_effort = "low"
+        client.client = TruncatingClient()
+
+        with patch("dogwood_disambiguator.model_client.time.sleep"):
+            result = client.generate_structured(
+                "generate_clarification", {"context": self.context()}
+            )
+
+        self.assertEqual(result["status"], "needs_user_input")
+        self.assertEqual(result["model_attempts"], 2)
+        self.assertEqual(result["stop_reason"], "end_turn")
+        self.assertEqual(result["model_usage"]["outputTokens"], 800)
+        retry_text = client.client.calls[1]["messages"][0]["content"][0][
+            "text"
+        ]
+        self.assertIn("reached max_tokens", retry_text)
+        self.assertIn("return shorter", retry_text)
+
+    def test_candidate_coverage_review_contract(self) -> None:
+        BedrockModelClient._validate_candidate_coverage_review(
+            {
+                "status": "needs_revision",
+                "missing_interpretations": [
+                    {
+                        "label": "Compare versions",
+                        "actions": ["compare_document_versions"],
+                        "reason": "It appears only in a broad union.",
+                    }
+                ],
+                "problems": ["A singleton interpretation is missing."],
+            }
+        )
+
+        with self.assertRaisesRegex(ValueError, "pass or needs_revision"):
+            BedrockModelClient._validate_candidate_coverage_review(
+                {
+                    "status": "maybe",
+                    "missing_interpretations": [],
+                    "problems": [],
+                }
+            )
+
+
+
+if __name__ == "__main__":
+    unittest.main()

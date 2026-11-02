@@ -1,0 +1,27 @@
+namespace RefundService {
+  type RefundInput = {
+    amount: Long,
+    fraud_risk: String,
+    reason: String
+  };
+
+  type SystemContext = {
+    now: datetime
+  };
+
+  entity Gateway;
+
+  entity User = {
+    id: String
+  } tags String;
+
+  action "Refund" appliesTo {
+    principal: [User],
+    resource: [Gateway],
+    context: {
+      input: RefundInput,
+      system: SystemContext
+    }
+  };
+}
+

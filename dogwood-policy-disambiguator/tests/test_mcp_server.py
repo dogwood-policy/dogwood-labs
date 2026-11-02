@@ -1,0 +1,175 @@
+"""Protocol-level tests for the dependency-free MCP dispatcher."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+MVP_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(MVP_ROOT / "src"))
+
+from dogwood_disambiguator.mcp_server import (  # noqa: E402
+    AUDIT_LOG_ENV,
+    McpDispatcher,
+    _append_audit_event,
+)
+from dogwood_disambiguator.model_client import FixtureModelClient  # noqa: E402
+from dogwood_disambiguator.service import DisambiguationService  # noqa: E402
+
+
+EXAMPLE_ROOT = MVP_ROOT / "examples" / "refund-policy"
+
+
+class McpDispatcherTest(unittest.TestCase):
+    def setUp(self) -> None:
+        service = DisambiguationService(FixtureModelClient())
+        self.dispatcher = McpDispatcher(service)
+        self.schema = (EXAMPLE_ROOT / "schema.cedarschema").read_text()
+
+    def test_initialize_echoes_requested_protocol(self) -> None:
+        response = self.dispatcher.dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25"},
+            }
+        )
+
+        self.assertEqual(
+            response["result"]["protocolVersion"], "2025-11-25"
+        )
+        self.assertIn("tools", response["result"]["capabilities"])
+
+    def test_notification_has_no_response(self) -> None:
+        self.assertIsNone(
+            self.dispatcher.dispatch(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                }
+            )
+        )
+
+    def test_tools_list_exposes_three_operations(self) -> None:
+        response = self.dispatcher.dispatch(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        )
+
+        self.assertEqual(
+            {tool["name"] for tool in response["result"]["tools"]},
+            {
+                "generate_clarification",
+                "resolve_clarification",
+                "analyze_conflicts",
+            },
+        )
+        resolve = next(
+            tool
+            for tool in response["result"]["tools"]
+            if tool["name"] == "resolve_clarification"
+        )
+        answer_properties = resolve["inputSchema"]["properties"]["answer"][
+            "properties"
+        ]
+        self.assertIn("edited_values", answer_properties)
+        generate = next(
+            tool
+            for tool in response["result"]["tools"]
+            if tool["name"] == "generate_clarification"
+        )
+        classification_properties = generate["inputSchema"]["properties"][
+            "context"
+        ]["properties"]["classification"]["properties"]
+        self.assertNotIn("ambiguity_kind", classification_properties)
+
+    def test_tools_call_returns_text_and_structured_content(self) -> None:
+        response = self.dispatcher.dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "generate_clarification",
+                    "arguments": {
+                        "context": {
+                            "policy_id": "refund",
+                            "natural_language_policy": (
+                                "Users with the Finance role may issue "
+                                "low-risk refunds."
+                            ),
+                            "schema": {"action_schema": self.schema},
+                            "existing_policies": [],
+                            "classification": {
+                                "label": "Ambiguous",
+                                "rationale": "low-risk is unclear",
+                            },
+                            "decision_record": {
+                                "version": 1,
+                                "decisions": [],
+                            },
+                        }
+                    },
+                },
+            }
+        )
+
+        tool_result = response["result"]
+        self.assertFalse(tool_result["isError"])
+        self.assertEqual(
+            tool_result["structuredContent"]["status"],
+            "needs_user_input",
+        )
+        self.assertEqual(tool_result["content"][0]["type"], "text")
+
+    def test_invalid_arguments_return_tool_error(self) -> None:
+        response = self.dispatcher.dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "generate_clarification",
+                    "arguments": {},
+                },
+            }
+        )
+
+        self.assertTrue(response["result"]["isError"])
+        self.assertEqual(
+            response["result"]["structuredContent"]["code"],
+            "invalid_arguments",
+        )
+
+    def test_unknown_method_returns_json_rpc_error(self) -> None:
+        response = self.dispatcher.dispatch(
+            {"jsonrpc": "2.0", "id": 5, "method": "unknown"}
+        )
+        self.assertEqual(response["error"]["code"], -32601)
+
+    def test_audit_events_are_written_only_when_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audit.jsonl"
+            with patch.dict(os.environ, {AUDIT_LOG_ENV: str(path)}):
+                _append_audit_event(
+                    {
+                        "direction": "request",
+                        "message": {"method": "tools/list"},
+                    }
+                )
+            event = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(event["direction"], "request")
+        self.assertEqual(event["message"]["method"], "tools/list")
+        self.assertIsInstance(event["timestamp_unix"], float)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

@@ -1,0 +1,15 @@
+// Refunds above $1,000 require the Manager role.
+@id("manager-approval")
+forbid (
+    principal,
+    action == RefundService::Action::"Refund",
+    resource
+)
+when {
+    context.input.amount > 1000 &&
+    !(
+        principal.hasTag("role") &&
+        principal.getTag("role") == "Manager"
+    )
+};
+

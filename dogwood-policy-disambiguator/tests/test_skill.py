@@ -1,0 +1,65 @@
+"""Structural checks for the packaged coding-agent skill."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+
+MVP_ROOT = Path(__file__).resolve().parents[1]
+SKILL_ROOT = MVP_ROOT / "skills" / "dogwood-policy-disambiguation"
+
+
+class SkillPackagingTest(unittest.TestCase):
+    def test_skill_frontmatter_and_references_exist(self) -> None:
+        text = (SKILL_ROOT / "SKILL.md").read_text()
+        self.assertTrue(text.startswith("---\n"))
+        self.assertIn("name: dogwood-policy-disambiguation", text)
+        self.assertIn("generate_clarification", text)
+        self.assertIn("analyze_conflicts", text)
+
+        for name in (
+            "classification-rubric.md",
+            "tool-contracts.md",
+            "decision-record.md",
+        ):
+            self.assertTrue((SKILL_ROOT / "references" / name).is_file())
+
+    def test_model_prompts_are_packaged(self) -> None:
+        prompt_root = (
+            MVP_ROOT / "src" / "dogwood_disambiguator" / "prompts"
+        )
+        for operation in (
+            "generate_clarification",
+            "resolve_clarification",
+            "analyze_conflicts",
+            "review_candidate_coverage",
+        ):
+            text = (prompt_root / f"{operation}.md").read_text()
+            self.assertIn("Prompt version:", text)
+            self.assertIn("JSON", text)
+
+    def test_generation_prompt_requires_atomic_action_coverage(self) -> None:
+        text = (
+            MVP_ROOT
+            / "src"
+            / "dogwood_disambiguator"
+            / "prompts"
+            / "generate_clarification.md"
+        ).read_text()
+
+        self.assertIn("complete action sets", text)
+        self.assertIn("singleton candidate", text)
+        self.assertIn("mutually", text)
+        self.assertIn("exclusive specific actions", text)
+        self.assertIn("editable value does not make the", text)
+        self.assertIn("hard output budgets", text)
+        self.assertIn("one or two candidates by default", text)
+        self.assertIn("candidate inclusion gate", text)
+        self.assertIn("Do not offer a request-only or error-only", text)
+        self.assertIn("Every proposed comparison key must exist", text)
+        self.assertIn("disambiguator-v11", text)
+
+if __name__ == "__main__":
+    unittest.main()
