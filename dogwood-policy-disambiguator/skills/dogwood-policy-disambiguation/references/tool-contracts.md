@@ -22,6 +22,14 @@ edit each suggested value. Relay the question text, labels, interpretations,
 behavioral examples, schema grounding, and editability without semantic
 modification.
 
+When `quality_metadata.coverage_review_status` is `repair_error`, the returned
+question is valid but an automated coverage review identified interpretations
+that the failed repair did not add. Before asking the user to choose, disclose
+that the choices may be incomplete and relay `missing_interpretations` as
+uncovered, non-selectable considerations. Do not invent candidate ids. The
+user may provide a complete custom interpretation through `answer_text`, or
+the agent may retry `generate_clarification`.
+
 When returning the user's selection, copy identifiers from the response:
 
 - `answer.question_id` is the returned `question.id`.

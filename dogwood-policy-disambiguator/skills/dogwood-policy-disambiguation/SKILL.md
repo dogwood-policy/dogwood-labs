@@ -26,7 +26,14 @@ before calling the MCP tools. Keep decisions in the format described by
    value; explicitly ask the user to confirm or edit it. Prefer structured
    `edited_values` for changes to declared editable fields, including duration
    units. Send the exact returned question snapshot and the user's answer to
-   `resolve_clarification`.
+   `resolve_clarification`. If
+   `quality_metadata.coverage_review_status` is `repair_error`, disclose that
+   the candidate coverage repair failed and the returned choices may be
+   incomplete. Relay `missing_interpretations` as uncovered considerations,
+   not as selectable candidates with invented ids. Let the user provide a
+   complete custom interpretation through `answer_text`, or retry
+   `generate_clarification`; never silently present the candidate list as
+   complete.
 4. For `Not Translatable`, explain the missing information, schema support, or
    language capability and stop.
 5. For `Translatable`, use Dogwood's existing `autoformalize-policies` guidance

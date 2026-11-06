@@ -427,8 +427,11 @@ def serve() -> None:
                     file=sys.stderr,
                     flush=True,
                 )
+                request_id = (
+                    message.get("id") if isinstance(message, dict) else None
+                )
                 response = McpDispatcher._error(
-                    None, -32603, "Internal server error"
+                    request_id, -32603, "Internal server error"
                 )
         try:
             if message is None:

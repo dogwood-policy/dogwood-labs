@@ -112,6 +112,42 @@ when {
 
         validate_tool_result("generate_clarification", result)
 
+    def test_generated_identifiers_reject_surrounding_whitespace(
+        self,
+    ) -> None:
+        result = FixtureModelClient().generate_structured(
+            "generate_clarification", {"context": self.context()}
+        )
+        result["question"]["id"] = f' {result["question"]["id"]}'
+        with self.assertRaisesRegex(
+            ContractError, "question.id must not have leading"
+        ):
+            validate_tool_result("generate_clarification", result)
+
+        result = FixtureModelClient().generate_structured(
+            "generate_clarification", {"context": self.context()}
+        )
+        result["question"]["candidates"][0]["id"] += " "
+        with self.assertRaisesRegex(
+            ContractError, r"question\.candidates\[0\]\.id must not"
+        ):
+            validate_tool_result("generate_clarification", result)
+
+        result = FixtureModelClient().generate_structured(
+            "generate_clarification", {"context": self.context()}
+        )
+        editable_candidate = next(
+            candidate
+            for candidate in result["question"]["candidates"]
+            if candidate.get("editable_values")
+        )
+        editable_candidate["editable_values"][0]["name"] += " "
+        with self.assertRaisesRegex(
+            ContractError,
+            r"editable_values\[0\]\.name must not have leading",
+        ):
+            validate_tool_result("generate_clarification", result)
+
     def test_generate_requires_ambiguous_classification(self) -> None:
         with self.assertRaisesRegex(ContractError, "Ambiguous"):
             self.service.call_tool(
@@ -132,11 +168,81 @@ when {
         self.assertEqual(result["status"], "needs_user_input")
         self.assertNotIn("quality_metadata", result)
 
+    def test_transaction_rationale_does_not_trigger_action_review(
+        self,
+    ) -> None:
+        class CountingModel:
+            def __init__(inner_self):
+                inner_self.review_calls = 0
+
+            def generate_structured(inner_self, operation, request):
+                return FixtureModelClient().generate_structured(
+                    operation, request
+                )
+
+            def review_candidate_coverage(inner_self, request):
+                inner_self.review_calls += 1
+                raise AssertionError("action review should not run")
+
+        model = CountingModel()
+        service = DisambiguationService(model)
+        context = self.context()
+        context["classification"]["rationale"] = (
+            "The transaction limit is ambiguous."
+        )
+
+        result = service.call_tool(
+            "generate_clarification", {"context": context}
+        )
+
+        self.assertEqual(result["status"], "needs_user_input")
+        self.assertEqual(model.review_calls, 0)
+
     def test_generate_request_includes_schema_coverage_hints(self) -> None:
         hints = self.service._coverage_hints(self.context())
 
         self.assertIn("Refund", hints["declared_actions"])
         self.assertEqual(hints["declared_event_kinds"], [])
+
+    def test_schema_coverage_hints_support_cedar_action_forms(self) -> None:
+        context = self.context()
+        context["schema"]["action_schema"] = """
+        // action Ignored appliesTo {};
+        /* action "AlsoIgnored" appliesTo {}; */
+        action "Read", "Write" appliesTo {};
+        action Http appliesTo {};
+        action CallTool in [Mcp] appliesTo {};
+        action Delete, Update appliesTo {};
+        @doc("Use action Phantom only in prose")
+        entity User;
+        action "http://read", "literal/*marker*/name" appliesTo {};
+        """
+
+        hints = self.service._coverage_hints(context)
+
+        self.assertEqual(
+            hints["declared_actions"],
+            [
+                "CallTool",
+                "Delete",
+                "Http",
+                "Read",
+                "Update",
+                "Write",
+                "http://read",
+                "literal/*marker*/name",
+            ],
+        )
+
+    def test_generate_accepts_null_optional_event_schema(self) -> None:
+        context = self.context()
+        context["schema"]["event_schema"] = None
+
+        result = self.service.call_tool(
+            "generate_clarification", {"context": context}
+        )
+
+        self.assertEqual(result["status"], "needs_user_input")
 
     def test_action_candidate_review_can_request_one_repair(self) -> None:
         class ReviewingModel:
@@ -191,6 +297,66 @@ when {
             result["quality_metadata"]["generation_passes"], 2
         )
         self.assertEqual(len(result["pipeline_calls"]), 3)
+
+    def test_action_candidate_review_falls_back_when_repair_fails(
+        self,
+    ) -> None:
+        class FailingRepairModel:
+            def __init__(inner_self):
+                inner_self.generation_calls = 0
+
+            def generate_structured(inner_self, operation, request):
+                inner_self.generation_calls += 1
+                if inner_self.generation_calls == 1:
+                    return FixtureModelClient().generate_structured(
+                        operation, request
+                    )
+                raise RuntimeError("ThrottlingException during repair")
+
+            def review_candidate_coverage(inner_self, request):
+                return {
+                    "status": "needs_revision",
+                    "missing_interpretations": [
+                        {
+                            "label": "Refund only",
+                            "actions": ["Refund"],
+                            "reason": "The action needs a standalone option.",
+                        }
+                    ],
+                    "problems": [
+                        "A plausible action appears only in a broader set."
+                    ],
+                    "prompt_version": "candidate-coverage-review-v1",
+                }
+
+        model = FailingRepairModel()
+        service = DisambiguationService(model)
+        context = self.context()
+        context["classification"]["rationale"] = (
+            "The requirement may refer to multiple schema actions."
+        )
+
+        result = service.call_tool(
+            "generate_clarification", {"context": context}
+        )
+
+        self.assertEqual(result["status"], "needs_user_input")
+        self.assertEqual(model.generation_calls, 2)
+        self.assertEqual(
+            result["quality_metadata"]["coverage_review_status"],
+            "repair_error",
+        )
+        self.assertEqual(
+            result["quality_metadata"]["missing_interpretations"][0][
+                "label"
+            ],
+            "Refund only",
+        )
+        self.assertIn(
+            "ThrottlingException",
+            result["quality_metadata"]["repair_error"],
+        )
+        self.assertEqual(len(result["pipeline_calls"]), 2)
 
     def test_resolve_selected_candidate_returns_clarified_nl(self) -> None:
         clarification = self.service.call_tool(
@@ -365,6 +531,42 @@ when {
             [{"name": "recency_window", "value": "12", "unit": "hours"}],
         )
 
+    def test_iso_duration_accepts_single_digit_value(self) -> None:
+        declared_values = [
+            {
+                "name": "recency_window",
+                "suggested_value": "P30D",
+                "value_type": "duration",
+                "suggestion_basis": "Tentative.",
+            }
+        ]
+
+        edited = validate_edited_values(
+            [{"name": "recency_window", "value": "P1D"}],
+            "answer.edited_values",
+            declared_values,
+        )
+
+        self.assertEqual(
+            edited,
+            [{"name": "recency_window", "value": "P1D"}],
+        )
+        for invalid_value in ("P", "PT"):
+            with self.subTest(invalid_value=invalid_value):
+                with self.assertRaisesRegex(
+                    ContractError, "must be a numeric duration"
+                ):
+                    validate_edited_values(
+                        [
+                            {
+                                "name": "recency_window",
+                                "value": invalid_value,
+                            }
+                        ],
+                        "answer.edited_values",
+                        declared_values,
+                    )
+
     def test_structured_value_edit_cannot_mix_with_answer_text(self) -> None:
         clarification = self.service.call_tool(
             "generate_clarification", {"context": self.context()}
@@ -410,6 +612,51 @@ when {
         self.assertEqual(
             result["question"]["id"], "manager-approval-conflict"
         )
+
+    def test_fixture_does_not_treat_10000_cap_as_1000_cap(self) -> None:
+        result = self.service.call_tool(
+            "analyze_conflicts",
+            {
+                "policy_id": "finance-low-risk-refund",
+                "source_natural_language_policy": (
+                    "Users with the Finance role may issue LOW-risk refunds "
+                    "of at most $10000."
+                ),
+                "validated_dogwood_policy": (
+                    f"{self.initial_policy}\n"
+                    "// Refund amount is at most $10000."
+                ),
+                "existing_policies": [self.manager_policy],
+                "schema": {"action_schema": self.schema},
+                "decision_record": {"version": 1, "decisions": []},
+            },
+        )
+
+        self.assertEqual(result["status"], "needs_user_input")
+
+    def test_fixture_does_not_treat_10000_rule_as_1000_rule(self) -> None:
+        manager_policy = self.manager_policy.replace(
+            "$1,000", "$10,000"
+        ).replace("> 1000", "> 10000")
+        result = self.service.call_tool(
+            "analyze_conflicts",
+            {
+                "policy_id": "finance-low-risk-refund",
+                "source_natural_language_policy": (
+                    "Users with the Finance role may issue LOW-risk refunds "
+                    "of at most $5000."
+                ),
+                "validated_dogwood_policy": (
+                    f"{self.initial_policy}\n"
+                    "// Refund amount is at most $5000."
+                ),
+                "existing_policies": [manager_policy],
+                "schema": {"action_schema": self.schema},
+                "decision_record": {"version": 1, "decisions": []},
+            },
+        )
+
+        self.assertEqual(result["status"], "no_conflict")
 
     def test_resolved_final_policy_has_no_fixture_conflict(self) -> None:
         result = self.service.call_tool(
@@ -828,11 +1075,14 @@ when {
         client.reasoning_effort = "low"
         client.client = RepairingClient()
 
-        with patch("dogwood_disambiguator.model_client.time.sleep"):
+        with patch(
+            "dogwood_disambiguator.model_client.time.sleep"
+        ) as sleep_mock:
             result = client.generate_structured(
                 "generate_clarification", {"context": self.context()}
             )
 
+        sleep_mock.assert_not_called()
         self.assertEqual(result["status"], "needs_user_input")
         self.assertEqual(len(client.client.calls), 2)
         self.assertEqual(result["model_attempts"], 2)
@@ -848,6 +1098,58 @@ when {
         ]
         self.assertIn("failed output validation", retry_text)
         self.assertIn("tool result.status", retry_text)
+
+    def test_bedrock_backs_off_for_transient_service_error(self) -> None:
+        valid_result = FixtureModelClient().generate_structured(
+            "generate_clarification", {"context": self.context()}
+        )
+
+        class TransientBedrockError(Exception):
+            response = {
+                "Error": {
+                    "Code": "ThrottlingException",
+                    "Message": "Rate exceeded.",
+                }
+            }
+
+        class RetryingClient:
+            def __init__(inner_self):
+                inner_self.calls = 0
+
+            def converse(inner_self, **kwargs):
+                inner_self.calls += 1
+                if inner_self.calls == 1:
+                    raise TransientBedrockError()
+                return {
+                    "stopReason": "end_turn",
+                    "output": {
+                        "message": {
+                            "content": [
+                                {"text": json.dumps(valid_result)}
+                            ]
+                        }
+                    },
+                }
+
+        client = object.__new__(BedrockModelClient)
+        client.model_id = "test-model"
+        client.region = "us-test-1"
+        client.max_tokens = 4096
+        client.temperature = None
+        client.max_retries = 1
+        client.reasoning_effort = "low"
+        client.client = RetryingClient()
+
+        with patch(
+            "dogwood_disambiguator.model_client.time.sleep"
+        ) as sleep_mock:
+            result = client.generate_structured(
+                "generate_clarification", {"context": self.context()}
+            )
+
+        sleep_mock.assert_called_once_with(1)
+        self.assertEqual(result["status"], "needs_user_input")
+        self.assertEqual(client.client.calls, 2)
 
     def test_bedrock_retries_truncated_output_with_concise_feedback(self) -> None:
         valid_result = FixtureModelClient().generate_structured(

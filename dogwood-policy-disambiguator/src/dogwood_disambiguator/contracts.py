@@ -176,7 +176,7 @@ def _validate_edited_value_type(
             return
         if (
             re.fullmatch(
-                r"P(?=.+\d)(?:\d+(?:\.\d+)?[YMWD])*"
+                r"P(?=.*\d)(?:\d+(?:\.\d+)?[YMWD])*"
                 r"(?:T(?:\d+(?:\.\d+)?[HMS])+)?",
                 value.upper(),
             )
@@ -295,7 +295,11 @@ def validate_context(value: Any) -> dict[str, Any]:
 
 def validate_question(value: Any) -> dict[str, Any]:
     question = require_object(value, "question")
-    require_string(question.get("id"), "question.id")
+    question_id = require_string(question.get("id"), "question.id")
+    if question_id != question["id"]:
+        raise ContractError(
+            "question.id must not have leading or trailing whitespace"
+        )
     kind = require_string(question.get("kind"), "question.kind")
     if kind not in VALID_QUESTION_KINDS:
         raise ContractError("question.kind must be ambiguity or conflict")
@@ -319,6 +323,11 @@ def validate_question(value: Any) -> dict[str, Any]:
         candidate_id = require_string(
             candidate.get("id"), f"question.candidates[{index}].id"
         )
+        if candidate_id != candidate["id"]:
+            raise ContractError(
+                f"question.candidates[{index}].id must not have leading "
+                "or trailing whitespace"
+            )
         if candidate_id in seen_ids:
             raise ContractError("question candidate ids must be unique")
         seen_ids.add(candidate_id)
@@ -394,6 +403,11 @@ def validate_question(value: Any) -> dict[str, Any]:
             editable_name = require_string(
                 editable_value.get("name"), f"{prefix}.name"
             )
+            if editable_name != editable_value["name"]:
+                raise ContractError(
+                    f"{prefix}.name must not have leading or trailing "
+                    "whitespace"
+                )
             if editable_name in seen_editable_names:
                 raise ContractError(
                     f"question.candidates[{index}].editable_values names "

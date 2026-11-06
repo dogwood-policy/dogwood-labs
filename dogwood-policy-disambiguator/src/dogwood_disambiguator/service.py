@@ -24,6 +24,89 @@ from .model_client import ModelClient, model_client_from_environment
 MAX_REQUEST_BYTES = 512 * 1024
 
 
+def _declared_action_names(action_schema: str) -> list[str]:
+    """Extract action names without treating comments or prose as syntax."""
+    tokens: list[tuple[str, str]] = []
+    index = 0
+    while index < len(action_schema):
+        character = action_schema[index]
+
+        if character.isspace():
+            index += 1
+            continue
+        if action_schema.startswith("//", index):
+            newline = action_schema.find("\n", index + 2)
+            index = len(action_schema) if newline < 0 else newline + 1
+            continue
+        if action_schema.startswith("/*", index):
+            comment_end = action_schema.find("*/", index + 2)
+            index = (
+                len(action_schema)
+                if comment_end < 0
+                else comment_end + 2
+            )
+            continue
+        if character == '"':
+            literal_start = index
+            index += 1
+            escaped = False
+            while index < len(action_schema):
+                current = action_schema[index]
+                index += 1
+                if escaped:
+                    escaped = False
+                elif current == "\\":
+                    escaped = True
+                elif current == '"':
+                    break
+            literal = action_schema[literal_start:index]
+            try:
+                value = json.loads(literal)
+            except (json.JSONDecodeError, TypeError):
+                value = literal[1:-1]
+            tokens.append(("string", value))
+            continue
+        if character.isalpha() or character == "_":
+            identifier_start = index
+            index += 1
+            while index < len(action_schema):
+                current = action_schema[index]
+                if not (current.isalnum() or current == "_"):
+                    break
+                index += 1
+            tokens.append(
+                (
+                    "identifier",
+                    action_schema[identifier_start:index],
+                )
+            )
+            continue
+
+        tokens.append(("symbol", character))
+        index += 1
+
+    actions: set[str] = set()
+    for token_index, (kind, value) in enumerate(tokens):
+        if kind != "identifier" or value != "action":
+            continue
+        name_index = token_index + 1
+        expect_name = True
+        while name_index < len(tokens):
+            next_kind, next_value = tokens[name_index]
+            if expect_name:
+                if next_kind not in {"identifier", "string"}:
+                    break
+                actions.add(next_value)
+                expect_name = False
+            else:
+                if next_kind != "symbol" or next_value != ",":
+                    break
+                expect_name = True
+            name_index += 1
+
+    return sorted(actions)
+
+
 class DisambiguationService:
     """Validate tool inputs, invoke a model backend, and validate outputs."""
 
@@ -86,7 +169,8 @@ class DisambiguationService:
             for candidate in result["question"]["candidates"]
         }
         action_choice_visible = len(action_sets) > 1
-        if "action" not in rationale and not action_choice_visible:
+        mentions_action = re.search(r"\bactions?\b", rationale) is not None
+        if not mentions_action and not action_choice_visible:
             return result
 
         review_method = getattr(
@@ -147,9 +231,31 @@ class DisambiguationService:
             ],
             "problems": review["problems"],
         }
-        repaired = self.model_client.generate_structured(
-            "generate_clarification", repair_request
-        )
+        try:
+            repaired = self.model_client.generate_structured(
+                "generate_clarification", repair_request
+            )
+        except Exception as error:
+            result["quality_metadata"] = {
+                "generation_passes": 1,
+                "coverage_review_status": "repair_error",
+                "coverage_review_prompt_version": review[
+                    "prompt_version"
+                ],
+                "missing_interpretations": review[
+                    "missing_interpretations"
+                ],
+                "repair_error": f"{type(error).__name__}: {error}"[:1000],
+            }
+            result["pipeline_calls"] = [
+                self._model_call_metadata(
+                    "generate_clarification", result
+                ),
+                self._model_call_metadata(
+                    "review_candidate_coverage", review
+                ),
+            ]
+            return result
         repaired["quality_metadata"] = {
             "generation_passes": 2,
             "coverage_review_status": "revision_requested",
@@ -304,10 +410,8 @@ class DisambiguationService:
     def _coverage_hints(context: dict[str, Any]) -> dict[str, list[str]]:
         schema = context["schema"]
         action_schema = schema["action_schema"]
-        event_schema = schema.get("event_schema", "")
-        actions = sorted(
-            set(re.findall(r'\baction\s+"([^"]+)"', action_schema))
-        )
+        event_schema = schema.get("event_schema") or ""
+        actions = _declared_action_names(action_schema)
         event_kinds = sorted(
             set(
                 re.findall(

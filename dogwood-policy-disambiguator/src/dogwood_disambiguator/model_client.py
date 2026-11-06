@@ -293,11 +293,18 @@ class FixtureModelClient:
 
         has_manager_limit = (
             "manager" in existing_normalized
-            and re.search(r"(?:>|above|over)\s*\$?1[,_]?000", existing_normalized)
+            and re.search(
+                r"(?:>|above|over)\s*\$?1[,_]?000(?![,_]?\d)",
+                existing_normalized,
+            )
             is not None
         )
         capped_at_manager_limit = (
-            re.search(r"(?:<=|at most|no more than)\s*\$?1[,_]?000", combined)
+            re.search(
+                r"(?:<=|at most|no more than)"
+                r"\s*\$?1[,_]?000(?![,_]?\d)",
+                combined,
+            )
             is not None
         )
         fraud_based = "fraud_risk" in combined or "fraud-risk" in combined
@@ -626,7 +633,8 @@ class BedrockModelClient:
                 ):
                     if self._is_model_output_error(error):
                         validation_feedback = str(error)[:1000]
-                    time.sleep(2**attempt)
+                    else:
+                        time.sleep(2**attempt)
                     continue
                 break
         detail = self._format_error(last_error)

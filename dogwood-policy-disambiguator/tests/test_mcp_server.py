@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -18,6 +19,7 @@ from dogwood_disambiguator.mcp_server import (  # noqa: E402
     AUDIT_LOG_ENV,
     McpDispatcher,
     _append_audit_event,
+    serve,
 )
 from dogwood_disambiguator.model_client import FixtureModelClient  # noqa: E402
 from dogwood_disambiguator.service import DisambiguationService  # noqa: E402
@@ -152,6 +154,35 @@ class McpDispatcherTest(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 5, "method": "unknown"}
         )
         self.assertEqual(response["error"]["code"], -32601)
+
+    def test_internal_error_response_preserves_request_id(self) -> None:
+        request = {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {},
+        }
+        standard_input = io.TextIOWrapper(
+            io.BytesIO((json.dumps(request) + "\n").encode()),
+            encoding="utf-8",
+        )
+        standard_output = io.StringIO()
+
+        with (
+            patch.object(sys, "stdin", standard_input),
+            patch.object(sys, "stdout", standard_output),
+            patch.object(sys, "stderr", io.StringIO()),
+            patch.object(
+                McpDispatcher,
+                "dispatch",
+                side_effect=RuntimeError("unexpected"),
+            ),
+        ):
+            serve()
+
+        response = json.loads(standard_output.getvalue())
+        self.assertEqual(response["id"], 7)
+        self.assertEqual(response["error"]["code"], -32603)
 
     def test_audit_events_are_written_only_when_configured(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

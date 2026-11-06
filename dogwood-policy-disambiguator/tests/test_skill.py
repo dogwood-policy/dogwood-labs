@@ -61,5 +61,17 @@ class SkillPackagingTest(unittest.TestCase):
         self.assertIn("Every proposed comparison key must exist", text)
         self.assertIn("disambiguator-v11", text)
 
+    def test_skill_handles_failed_candidate_coverage_repair(self) -> None:
+        skill = (SKILL_ROOT / "SKILL.md").read_text()
+        contracts = (
+            SKILL_ROOT / "references" / "tool-contracts.md"
+        ).read_text()
+
+        for text in (skill, contracts):
+            self.assertIn("repair_error", text)
+            self.assertIn("missing_interpretations", text)
+            self.assertIn("answer_text", text)
+            self.assertIn("incomplete", text)
+
 if __name__ == "__main__":
     unittest.main()
