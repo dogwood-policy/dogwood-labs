@@ -1,0 +1,7 @@
+{
+  "name": "dogwood-policy-disambiguation",
+  "description": "Schema-grounded clarification and policy-set interaction review for Dogwood policy authoring.",
+  "version": "0.2.0",
+  "skills": "./skills/"
+}
+

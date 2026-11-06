@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "dogwood-disambiguator": {
+      "command": "/absolute/path/to/dogwood-policy-disambiguator/.venv/bin/dogwood-disambiguator",
+      "args": [],
+      "env": {
+        "DOGWOOD_DISAMBIGUATOR_BACKEND": "bedrock",
+        "DOGWOOD_DISAMBIGUATOR_AWS_REGION": "us-west-2",
+        "DOGWOOD_DISAMBIGUATOR_MODEL_ID": "global.anthropic.claude-sonnet-5"
+      }
+    }
+  }
+}
+
