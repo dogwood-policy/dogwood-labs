@@ -634,7 +634,9 @@ when {
 
         self.assertEqual(result["status"], "needs_user_input")
 
-    def test_fixture_does_not_treat_10000_rule_as_1000_rule(self) -> None:
+    def test_fixture_returns_explicit_error_for_unsupported_manager_limit(
+        self,
+    ) -> None:
         manager_policy = self.manager_policy.replace(
             "$1,000", "$10,000"
         ).replace("> 1000", "> 10000")
@@ -643,20 +645,19 @@ when {
             {
                 "policy_id": "finance-low-risk-refund",
                 "source_natural_language_policy": (
-                    "Users with the Finance role may issue LOW-risk refunds "
-                    "of at most $5000."
+                    "Users with the Finance role may issue refunds whose "
+                    "fraud-risk assessment is LOW."
                 ),
-                "validated_dogwood_policy": (
-                    f"{self.initial_policy}\n"
-                    "// Refund amount is at most $5000."
-                ),
+                "validated_dogwood_policy": self.initial_policy,
                 "existing_policies": [manager_policy],
                 "schema": {"action_schema": self.schema},
                 "decision_record": {"version": 1, "decisions": []},
             },
         )
 
-        self.assertEqual(result["status"], "no_conflict")
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["code"], "unsupported_by_fixture")
+        self.assertIn("only models", result["message"])
 
     def test_resolved_final_policy_has_no_fixture_conflict(self) -> None:
         result = self.service.call_tool(

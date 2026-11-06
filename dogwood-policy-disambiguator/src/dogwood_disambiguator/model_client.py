@@ -291,14 +291,30 @@ class FixtureModelClient:
         combined = f"{policy}\n{source}".casefold()
         existing_normalized = existing.casefold()
 
-        has_manager_limit = (
-            "manager" in existing_normalized
-            and re.search(
-                r"(?:>|above|over)\s*\$?1[,_]?000(?![,_]?\d)",
-                existing_normalized,
-            )
-            is not None
+        manager_limit_values = (
+            {
+                int(match.group(1).replace(",", "").replace("_", ""))
+                for match in re.finditer(
+                    r"(?:>|above|over)\s*\$?"
+                    r"(\d(?:[\d,_]*\d)?)(?![,_]?\d)",
+                    existing_normalized,
+                )
+            }
+            if "manager" in existing_normalized
+            else set()
         )
+        if any(limit != 1000 for limit in manager_limit_values):
+            return {
+                "status": "error",
+                "code": "unsupported_by_fixture",
+                "message": (
+                    "The fixture backend only models a Manager-role "
+                    "threshold of $1,000; the supplied existing policies "
+                    "use another threshold."
+                ),
+                "prompt_version": self.prompt_version,
+            }
+        has_manager_limit = 1000 in manager_limit_values
         capped_at_manager_limit = (
             re.search(
                 r"(?:<=|at most|no more than)"
