@@ -1,15 +1,26 @@
 # Dogwood Policy Disambiguation
 
-This project adds multi-turn clarification and conflict handling to Dogwood
-policy authoring.
+This project helps coding agents clarify ambiguous natural-language policies before writing Dogwood policies. It asks the user to choose between interpretations that would produce different authorization results, preserves the answer for later turns, and checks the validated policy against existing policies.
 
-The complete workflow uses three separate components:
+The workflow uses three components:
 
-1. [Dogwood CLI](https://github.com/dogwood-policy/dogwood/tree/main/dogwood-cli) validates generated `.dw` policies.
-2. [Dogwood authoring skill](https://github.com/dogwood-policy/dogwood/blob/main/.claude/skills/autoformalize-policies/SKILL.md) tells a coding agent how to write Dogwood.
-3. **This project** provides the disambiguation skill and MCP server.
+1. The [Dogwood CLI](https://github.com/dogwood-policy/dogwood/tree/main/dogwood-cli) validates generated `.dw` policies.
+2. The [Dogwood authoring skill](https://github.com/dogwood-policy/dogwood/blob/main/.claude/skills/autoformalize-policies/SKILL.md) tells the coding agent how to write Dogwood.
+3. This project tells the coding agent when to ask the user for clarification and checks the completed policy against existing policies.
 
-Installing this project does not install Dogwood itself, so please complete the steps below in order.
+Installing this project does not install Dogwood. Complete the steps below in order.
+
+## What the MCP server does
+
+| Tool | Purpose |
+|------|---------|
+| `generate_clarification` | Creates a question and candidate interpretations based on the natural-language policy and policy schema |
+| `resolve_clarification` | Applies the user's answer and records the decision |
+| `analyze_conflicts` | Checks a validated policy against available existing policies |
+
+The MCP server generates and resolves questions. It does not write the final Dogwood policy. The coding agent writes the policy, and the Dogwood CLI validates it.
+
+The server communicates through standard input and output. It does not open a network listener or run as a separate background service.
 
 ## Requirements
 
@@ -17,9 +28,9 @@ Installing this project does not install Dogwood itself, so please complete the 
 - Rust and Cargo with Rust 2024 edition support
 - a checkout of the Dogwood repository
 - Claude Code, Codex CLI, Kiro CLI, or another MCP-compatible coding agent
-- optional: AWS credentials and Amazon Bedrock access for live model output
+- optional: AWS credentials and Amazon Bedrock access for general policy requests
 
-The examples below use this layout:
+The examples below use this directory layout:
 
 ```text
 workspace/
@@ -28,7 +39,7 @@ workspace/
 └── policy-project/                  # project where policies will be written
 ```
 
-Replace these directory names with your own paths.
+Replace the example directories with your own paths.
 
 ## 1. Install the Dogwood CLI
 
@@ -46,21 +57,29 @@ Confirm that the executable is available:
 dogwood --version
 ```
 
-The output should show `dogwood 1.0.0` or a later compatible version.
+The command should print the installed Dogwood version.
 
 ## 2. Install the MCP server
 
-From this project's root directory:
+From the `dogwood-policy-disambiguator` directory, create a virtual environment:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install --upgrade pip
+```
+
+Choose one installation:
+
+```bash
+# Local test backend:
+python3 -m pip install -e .
+
+# Or Amazon Bedrock:
 python3 -m pip install -e '.[bedrock]'
 ```
 
-This installs the `dogwood-disambiguator` command. Confirm both executables
-and run the included checks:
+This installs the `dogwood-disambiguator` command. Confirm both executables and run the included checks:
 
 ```bash
 command -v dogwood
@@ -68,85 +87,58 @@ command -v dogwood-disambiguator
 DOGWOOD_BIN="$(command -v dogwood)" ./scripts/validate.sh
 ```
 
-The checks should finish with `OK`, followed by successful Dogwood schema and
-policy validation.
+The checks should finish with successful Python tests followed by successful Dogwood schema and policy validation.
 
-## 3. Choose the values for the MCP configuration
+## 3. Choose a backend
 
-These are environment variables read by the MCP server when the coding agent
-starts it. You do not edit them in the Python source, and you do not need to
-export them globally in your shell.
+| Backend | Configuration value | AWS required | Intended use |
+|---------|---------------------|--------------|--------------|
+| Local test backend | `fixture` | No | Testing the included refund example |
+| Amazon Bedrock | `bedrock` | Yes | General policy requests |
 
-Put them in one of these two places:
+For the local test backend, set:
 
-- the Claude Code, Codex CLI, or Kiro CLI registration command in Step 4; or
-- the `env` object in [`mcp.example.json`](mcp.example.json).
-
-### Local fixture
-
-For a local setup test without AWS, put this value in the MCP configuration:
-
-```json
-{
-  "env": {
-    "DOGWOOD_DISAMBIGUATOR_BACKEND": "fixture"
-  }
-}
+```text
+DOGWOOD_DISAMBIGUATOR_BACKEND=fixture
 ```
 
-The fixture handles only the included refund example.
+For Amazon Bedrock, set:
 
-### Amazon Bedrock
-
-For general policy requests, put these values in the MCP configuration:
-
-```json
-{
-  "env": {
-    "DOGWOOD_DISAMBIGUATOR_BACKEND": "bedrock",
-    "DOGWOOD_DISAMBIGUATOR_AWS_REGION": "us-west-2",
-    "DOGWOOD_DISAMBIGUATOR_MODEL_ID": "global.anthropic.claude-sonnet-5"
-  }
-}
+```text
+DOGWOOD_DISAMBIGUATOR_BACKEND=bedrock
+DOGWOOD_DISAMBIGUATOR_AWS_REGION=us-west-2
+DOGWOOD_DISAMBIGUATOR_MODEL_ID=global.anthropic.claude-sonnet-5
 ```
 
-Before starting the coding agent, confirm that AWS authentication works in the
-same shell:
+The server reads these values when the coding agent starts it. Put them in the agent's MCP registration command in Step 4 or in the `env` object in [`mcp.example.json`](mcp.example.json). You do not need to edit the Python source or export the values globally.
+
+Before using Bedrock, confirm that AWS authentication works in the same shell:
 
 ```bash
 aws sts get-caller-identity
 ```
 
-The server uses the standard AWS SDK credential chain. Do not put access keys,
-session tokens, or other credentials in an MCP configuration file.
-
-The Step 4 commands below already include these Bedrock values, so you only
-need to replace the absolute path to the MCP executable.
+The server uses the standard AWS SDK credential chain. Do not put access keys, session tokens, or other credentials in an MCP configuration file.
 
 ## 4. Register the MCP server
 
-This is a standard-input/standard-output MCP server. Do not run it as a
-separate background service: the coding agent starts the command and
-communicates with it directly.
-
-Use the executable inside this project's virtual environment. This avoids
-depending on whether the coding agent activates your shell environment.
-
-First set its absolute path:
+Use the executable inside this project's virtual environment so the coding agent does not depend on your shell activating the environment:
 
 ```bash
 DISAMBIGUATOR_ROOT="/absolute/path/to/dogwood-policy-disambiguator"
 MCP_COMMAND="${DISAMBIGUATOR_ROOT}/.venv/bin/dogwood-disambiguator"
 ```
 
+The commands below configure Amazon Bedrock. To use the local test backend, remove the region and model variables and set only `DOGWOOD_DISAMBIGUATOR_BACKEND=fixture`.
+
 ### Claude Code
 
 ```bash
-claude mcp add --scope project dogwood-disambiguator \
-  -e DOGWOOD_DISAMBIGUATOR_BACKEND=bedrock \
-  -e DOGWOOD_DISAMBIGUATOR_AWS_REGION=us-west-2 \
-  -e DOGWOOD_DISAMBIGUATOR_MODEL_ID=global.anthropic.claude-sonnet-5 \
-  -- "${MCP_COMMAND}"
+claude mcp add --scope project \
+  --env DOGWOOD_DISAMBIGUATOR_BACKEND=bedrock \
+  --env DOGWOOD_DISAMBIGUATOR_AWS_REGION=us-west-2 \
+  --env DOGWOOD_DISAMBIGUATOR_MODEL_ID=global.anthropic.claude-sonnet-5 \
+  dogwood-disambiguator -- "${MCP_COMMAND}"
 
 claude mcp get dogwood-disambiguator
 ```
@@ -177,73 +169,48 @@ kiro-cli mcp add \
 kiro-cli mcp status --name dogwood-disambiguator
 ```
 
-To use the local fixture instead, replace the three Bedrock environment
-variables with:
-
-```text
-DOGWOOD_DISAMBIGUATOR_BACKEND=fixture
-```
-
 [`mcp.example.json`](mcp.example.json) contains the equivalent JSON configuration.
 
 ## 5. Install the two coding-agent skills
 
-The coding agent needs both:
+The coding agent needs:
 
 - `dogwood-policy-disambiguation` from this project; and
 - `autoformalize-policies` from the Dogwood repository.
 
-Set the three repository paths:
+Choose the skill directory for your coding agent:
+
+| Coding agent | Skill directory |
+|--------------|-----------------|
+| Claude Code | `${POLICY_PROJECT}/.claude/skills` |
+| Codex CLI | `${POLICY_PROJECT}/.agents/skills` |
+| Kiro CLI | `${POLICY_PROJECT}/.kiro/skills` |
+
+Set the repository paths and `AGENT_SKILLS_DIR`. This example uses Codex CLI:
 
 ```bash
 DOGWOOD_ROOT="/absolute/path/to/dogwood"
 DISAMBIGUATOR_ROOT="/absolute/path/to/dogwood-policy-disambiguator"
 POLICY_PROJECT="/absolute/path/to/policy-project"
+AGENT_SKILLS_DIR="${POLICY_PROJECT}/.agents/skills"
 ```
 
-Install the skills for the agent you use:
-
-### Claude Code
+Copy both skills and the Dogwood documentation:
 
 ```bash
-mkdir -p "${POLICY_PROJECT}/.claude/skills"
+mkdir -p "${AGENT_SKILLS_DIR}"
 cp -R "${DISAMBIGUATOR_ROOT}/skills/dogwood-policy-disambiguation" \
-  "${POLICY_PROJECT}/.claude/skills/"
+  "${AGENT_SKILLS_DIR}/"
 cp -R "${DOGWOOD_ROOT}/.claude/skills/autoformalize-policies" \
-  "${POLICY_PROJECT}/.claude/skills/"
+  "${AGENT_SKILLS_DIR}/"
 cp -R "${DOGWOOD_ROOT}/dogwood-docs" "${POLICY_PROJECT}/"
 ```
 
-### Codex CLI
+The Dogwood authoring skill reads the language guide from the copied `dogwood-docs` directory. Run the coding agent from `${POLICY_PROJECT}` so it can discover both skills and the documentation.
 
-```bash
-mkdir -p "${POLICY_PROJECT}/.agents/skills"
-cp -R "${DISAMBIGUATOR_ROOT}/skills/dogwood-policy-disambiguation" \
-  "${POLICY_PROJECT}/.agents/skills/"
-cp -R "${DOGWOOD_ROOT}/.claude/skills/autoformalize-policies" \
-  "${POLICY_PROJECT}/.agents/skills/"
-cp -R "${DOGWOOD_ROOT}/dogwood-docs" "${POLICY_PROJECT}/"
-```
+## 6. Verify the setup
 
-### Kiro CLI
-
-```bash
-mkdir -p "${POLICY_PROJECT}/.kiro/skills"
-cp -R "${DISAMBIGUATOR_ROOT}/skills/dogwood-policy-disambiguation" \
-  "${POLICY_PROJECT}/.kiro/skills/"
-cp -R "${DOGWOOD_ROOT}/.claude/skills/autoformalize-policies" \
-  "${POLICY_PROJECT}/.kiro/skills/"
-cp -R "${DOGWOOD_ROOT}/dogwood-docs" "${POLICY_PROJECT}/"
-```
-
-The copied `dogwood-docs` directory is required because the Dogwood authoring
-skill reads the language guide before writing a policy.
-
-Run the coding agent from `policy-project` so it can discover these files.
-
-## 6. Verify the agent setup
-
-Copy the included refund schema and existing policy into the policy project:
+Copy the included refund schema and existing Manager-approval policy into the policy project:
 
 ```bash
 mkdir -p "${POLICY_PROJECT}/existing-policies"
@@ -259,43 +226,24 @@ Start the coding agent from `${POLICY_PROJECT}`, then ask:
 Create a Dogwood policy for this requirement:
 Users with the Finance role may issue low-risk refunds.
 
-Use schema.cedarschema in this project. 
+Use schema.cedarschema in this project.
 ```
 
 A correct setup should:
 
-1. classify `low-risk` as ambiguous;
+1. identify `low-risk` as ambiguous;
 2. call `generate_clarification`;
-3. show the MCP-generated question and candidates to the user;
-4. send the user selected answer to `resolve_clarification`;
+3. show the generated question and candidates to the user;
+4. send the user's answer to `resolve_clarification`;
 5. write a `.dw` policy using the Dogwood authoring skill;
 6. run `dogwood validate`; and
 7. call `analyze_conflicts` after validation succeeds.
 
-The three MCP tools should appear as:
-
-- `generate_clarification`
-- `resolve_clarification`
-- `analyze_conflicts`
-
-## MCP responsibilities
-
-The MCP server generates and resolves clarification and conflict questions. It
-does not write the final Dogwood policy. The coding agent writes the policy and
-the Dogwood CLI validates it.
-
-The server communicates through standard input and output and does not open a
-network listener.
-
 ## Data handling
 
-When the Bedrock backend is enabled, policy text, schemas, existing policies,
-and relevant prior decisions are sent to the configured Bedrock model. Only
-use it with data that may be sent to that AWS account and region.
+When the Bedrock backend is enabled, policy text, schemas, existing policies, and relevant prior decisions are sent to the configured Bedrock model. Use it only with data that may be sent to that AWS account and region.
 
-Audit logging is disabled by default. Setting `DOGWOOD_MCP_AUDIT_LOG` writes
-complete MCP requests and responses to the selected local file. These records
-may contain confidential policy and schema content.
+Audit logging is disabled by default. Setting `DOGWOOD_MCP_AUDIT_LOG` writes complete MCP requests and responses to the selected local file. These records may contain confidential policy and schema content.
 
 ## Troubleshooting
 
@@ -309,38 +257,25 @@ export PATH="${HOME}/.cargo/bin:${PATH}"
 
 ### MCP server starts but Bedrock calls fail
 
-Check:
-
-```bash
-aws sts get-caller-identity
-```
-
-Then confirm the configured account and region can invoke the selected model.
+Run `aws sts get-caller-identity`, then confirm that the configured account and region can invoke the selected model.
 
 ### Coding agent cannot find the MCP server
 
-Use the absolute `.venv/bin/dogwood-disambiguator` path in the MCP
-configuration. Do not rely on activating the virtual environment after the
-coding agent has started.
+Use the absolute `.venv/bin/dogwood-disambiguator` path in the MCP configuration. Do not rely on activating the virtual environment after the coding agent has started.
 
-If you run `dogwood-disambiguator` directly and it appears to wait without
-printing anything, that is expected: it is waiting for MCP JSON-RPC input.
+Running `dogwood-disambiguator` directly may appear to hang because it is waiting for MCP JSON-RPC input.
 
 ### Coding agent calls the MCP server but does not write Dogwood
 
-Confirm that both skills and the `dogwood-docs` directory were copied into the
-policy project, and that `dogwood` is available on `PATH`.
+Confirm that both skills and the `dogwood-docs` directory were copied into the policy project and that `dogwood` is available on `PATH`.
 
 ## Evaluation
 
-The design, evaluation method, current results, and limitations are summarized
-in [`docs/DESIGN_AND_EVALUATION.md`](docs/DESIGN_AND_EVALUATION.md).
+See [`docs/DESIGN_AND_EVALUATION.md`](docs/DESIGN_AND_EVALUATION.md) for the design, evaluation method, current results, and limitations.
 
 ## Limitations
 
-- The Dogwood repository provides a reference interpreter and is not intended
-  to be used directly as a production authorization engine.
-- Conflict analysis uses the supplied policy context and is not a formal proof
-  of policy-set consistency.
-- The fixture backend supports only the included refund example.
+- The Dogwood repository provides a reference interpreter and is not intended to be used directly as a production authorization engine.
+- Conflict analysis uses the supplied policy context and is not a formal proof that a policy set is consistent.
+- The local test backend supports only the included refund example.
 - Model-generated candidates require user confirmation.
