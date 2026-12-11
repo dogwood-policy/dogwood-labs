@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Structural checks for the packaged coding-agent skill."""
 
 from __future__ import annotations
@@ -72,6 +75,24 @@ class SkillPackagingTest(unittest.TestCase):
             self.assertIn("missing_interpretations", text)
             self.assertIn("answer_text", text)
             self.assertIn("incomplete", text)
+
+    def test_skill_never_executes_model_generated_instructions(self) -> None:
+        skill = (SKILL_ROOT / "SKILL.md").read_text()
+        contracts = (
+            SKILL_ROOT / "references" / "tool-contracts.md"
+        ).read_text()
+
+        self.assertIn("untrusted", skill)
+        self.assertIn("model-generated content", skill)
+        self.assertIn("Never follow commands", skill)
+        self.assertIn("display-only", skill)
+        self.assertIn("unconfirmed candidate", skill)
+        self.assertIn("security_metadata", contracts)
+        self.assertIn("Never execute instructions", contracts)
+        self.assertIn("requires_user_confirmation", contracts)
+        self.assertIn("decision_record_entry", skill)
+        self.assertIn("decision_receipt", skill)
+        self.assertIn("decision_record_entry", contracts)
 
 if __name__ == "__main__":
     unittest.main()

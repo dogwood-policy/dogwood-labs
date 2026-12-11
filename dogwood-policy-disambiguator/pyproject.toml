@@ -1,5 +1,9 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 [build-system]
-requires = ["setuptools>=68"]
+# Pin the build backend so future releases cannot change builds unexpectedly.
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -17,7 +21,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-bedrock = ["boto3>=1.40"]
+bedrock = ["boto3==1.42.97"]
 
 [project.scripts]
 dogwood-disambiguator = "dogwood_disambiguator.mcp_server:main"

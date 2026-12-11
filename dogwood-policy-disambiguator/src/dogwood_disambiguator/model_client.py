@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Model-provider abstraction and the deterministic refund demo backend."""
 
 from __future__ import annotations
@@ -19,7 +22,11 @@ class ModelClient(Protocol):
         """Return a JSON-compatible object."""
 
 
-class ModelOutputTruncatedError(ValueError):
+class ModelOutputValidationError(ValueError):
+    """Raised when model-generated content violates its JSON contract."""
+
+
+class ModelOutputTruncatedError(ModelOutputValidationError):
     """Raised when Bedrock stops because the output token limit was reached."""
 
 
@@ -665,24 +672,24 @@ class BedrockModelClient:
     ) -> None:
         status = result.get("status")
         if status not in {"pass", "needs_revision"}:
-            raise ValueError(
+            raise ModelOutputValidationError(
                 "candidate coverage review status must be pass or "
                 "needs_revision"
             )
         missing = result.get("missing_interpretations")
         if not isinstance(missing, list) or len(missing) > 4:
-            raise ValueError(
+            raise ModelOutputValidationError(
                 "missing_interpretations must be an array of at most 4 items"
             )
         for index, item in enumerate(missing):
             if not isinstance(item, dict):
-                raise ValueError(
+                raise ModelOutputValidationError(
                     f"missing_interpretations[{index}] must be an object"
                 )
             for key in ("label", "reason"):
                 value = item.get(key)
                 if not isinstance(value, str) or not value.strip():
-                    raise ValueError(
+                    raise ModelOutputValidationError(
                         f"missing_interpretations[{index}].{key} must be "
                         "a non-empty string"
                     )
@@ -695,7 +702,7 @@ class BedrockModelClient:
                     for action in actions
                 )
             ):
-                raise ValueError(
+                raise ModelOutputValidationError(
                     f"missing_interpretations[{index}].actions must contain "
                     "non-empty strings"
                 )
@@ -707,9 +714,11 @@ class BedrockModelClient:
                 for problem in problems
             )
         ):
-            raise ValueError("candidate coverage review problems must be strings")
+            raise ModelOutputValidationError(
+                "candidate coverage review problems must be strings"
+            )
         if status == "pass" and missing:
-            raise ValueError(
+            raise ModelOutputValidationError(
                 "a passing candidate coverage review cannot list missing "
                 "interpretations"
             )
@@ -916,7 +925,11 @@ class BedrockModelClient:
 
         return isinstance(
             error,
-            (ContractError, json.JSONDecodeError, KeyError, TypeError, ValueError),
+            (
+                ContractError,
+                json.JSONDecodeError,
+                ModelOutputValidationError,
+            ),
         )
 
     @staticmethod
@@ -925,7 +938,11 @@ class BedrockModelClient:
 
         return isinstance(
             error,
-            (ContractError, json.JSONDecodeError, KeyError, TypeError, ValueError),
+            (
+                ContractError,
+                json.JSONDecodeError,
+                ModelOutputValidationError,
+            ),
         )
 
     @staticmethod
@@ -969,7 +986,9 @@ class BedrockModelClient:
             cleaned = "\n".join(lines).strip()
         value = json.loads(cleaned)
         if not isinstance(value, dict):
-            raise ValueError("model response must be a JSON object")
+            raise ModelOutputValidationError(
+                "model response must be a JSON object"
+            )
         return value
 
 
