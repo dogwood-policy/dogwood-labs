@@ -1,3 +1,6 @@
+<!-- Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Dogwood Policy Disambiguation
 
 This project helps coding agents clarify ambiguous natural-language policies before writing Dogwood policies. It asks the user to choose between interpretations that would produce different authorization results, preserves the answer for later turns, and checks the validated policy against existing policies.
@@ -41,13 +44,16 @@ workspace/
 
 Replace the example directories with your own paths.
 
-## 1. Install the Dogwood CLI
+## Installation
+
+### 1. Install the Dogwood CLI
 
 Clone Dogwood and install its command-line tool:
 
 ```bash
 git clone https://github.com/dogwood-policy/dogwood.git
 cd dogwood
+git checkout --detach 996d756de1013b7ae209a14f566a80375a59f2f0
 cargo install --locked --path dogwood-cli
 ```
 
@@ -57,9 +63,11 @@ Confirm that the executable is available:
 dogwood --version
 ```
 
-The command should print the installed Dogwood version.
+The command should print `dogwood 1.0.0`. The pinned commit above is the
+revision tested with this project. Update the commit and expected CLI version
+together after validating a newer Dogwood release.
 
-## 2. Install the MCP server
+### 2. Install the MCP server
 
 From the `dogwood-policy-disambiguator` directory, create a virtual environment:
 
@@ -76,8 +84,12 @@ Choose one installation:
 python3 -m pip install -e .
 
 # Or Amazon Bedrock:
-python3 -m pip install -e '.[bedrock]'
+python3 -m pip install -c constraints-bedrock.txt -e '.[bedrock]'
 ```
+
+`constraints-bedrock.txt` pins the complete tested Bedrock dependency set.
+Update it together with the `boto3` version in `pyproject.toml` after running
+the full test suite.
 
 This installs the `dogwood-disambiguator` command. Confirm both executables and run the included checks:
 
@@ -89,7 +101,7 @@ DOGWOOD_BIN="$(command -v dogwood)" ./scripts/validate.sh
 
 The checks should finish with successful Python tests followed by successful Dogwood schema and policy validation.
 
-## 3. Choose a backend
+### 3. Choose a backend
 
 | Backend | Configuration value | AWS required | Intended use |
 |---------|---------------------|--------------|--------------|
@@ -110,7 +122,10 @@ DOGWOOD_DISAMBIGUATOR_AWS_REGION=us-west-2
 DOGWOOD_DISAMBIGUATOR_MODEL_ID=global.anthropic.claude-sonnet-5
 ```
 
-The server reads these values when the coding agent starts it. Put them in the agent's MCP registration command in Step 4 or in the `env` object in [`mcp.example.json`](mcp.example.json). You do not need to edit the Python source or export the values globally.
+The server reads these values when the coding agent starts it. Put non-secret
+backend settings in the agent's MCP registration command in Step 4 or in the
+`env` object in [`mcp.example.json`](mcp.example.json). You do not need to edit
+the Python source or export the values globally.
 
 Before using Bedrock, confirm that AWS authentication works in the same shell:
 
@@ -120,7 +135,7 @@ aws sts get-caller-identity
 
 The server uses the standard AWS SDK credential chain. Do not put access keys, session tokens, or other credentials in an MCP configuration file.
 
-## 4. Register the MCP server
+### 4. Register the MCP server
 
 Use the executable inside this project's virtual environment so the coding agent does not depend on your shell activating the environment:
 
@@ -131,7 +146,7 @@ MCP_COMMAND="${DISAMBIGUATOR_ROOT}/.venv/bin/dogwood-disambiguator"
 
 The commands below configure Amazon Bedrock. To use the local test backend, remove the region and model variables and set only `DOGWOOD_DISAMBIGUATOR_BACKEND=fixture`.
 
-### Claude Code
+#### Claude Code
 
 ```bash
 claude mcp add --scope project \
@@ -143,7 +158,7 @@ claude mcp add --scope project \
 claude mcp get dogwood-disambiguator
 ```
 
-### Codex CLI
+#### Codex CLI
 
 ```bash
 codex mcp add dogwood-disambiguator \
@@ -155,7 +170,7 @@ codex mcp add dogwood-disambiguator \
 codex mcp get dogwood-disambiguator
 ```
 
-### Kiro CLI
+#### Kiro CLI
 
 ```bash
 kiro-cli mcp add \
@@ -171,7 +186,7 @@ kiro-cli mcp status --name dogwood-disambiguator
 
 [`mcp.example.json`](mcp.example.json) contains the equivalent JSON configuration.
 
-## 5. Install the two coding-agent skills
+### 5. Install the two skills
 
 The coding agent needs:
 
@@ -208,7 +223,7 @@ cp -R "${DOGWOOD_ROOT}/dogwood-docs" "${POLICY_PROJECT}/"
 
 The Dogwood authoring skill reads the language guide from the copied `dogwood-docs` directory. Run the coding agent from `${POLICY_PROJECT}` so it can discover both skills and the documentation.
 
-## 6. Verify the setup
+### 6. Verify the setup
 
 Copy the included refund schema and existing Manager-approval policy into the policy project:
 
@@ -243,7 +258,29 @@ A correct setup should:
 
 When the Bedrock backend is enabled, policy text, schemas, existing policies, and relevant prior decisions are sent to the configured Bedrock model. Use it only with data that may be sent to that AWS account and region.
 
-Audit logging is disabled by default. Setting `DOGWOOD_MCP_AUDIT_LOG` writes complete MCP requests and responses to the selected local file. These records may contain confidential policy and schema content.
+### Saved decisions
+
+When a user answers a clarification question, the server protects the saved
+decision against later changes or reuse with another policy. This protection
+continues to work after the server restarts. No setup is required.
+
+### Audit logs
+
+Logging is off by default. For production or other security-sensitive work,
+choose a log file by setting an absolute path:
+
+```text
+DOGWOOD_MCP_AUDIT_LOG=/absolute/path/to/dogwood-audit.jsonl
+```
+
+The default log records which MCP tools were called and whether they succeeded.
+It does not record policy text or user answers. The log file is accessible only
+to the current user.
+
+For troubleshooting, set `DOGWOOD_MCP_AUDIT_CONTENT=full` to also record
+complete requests and responses. Full logs may contain sensitive policy data
+and user decisions, so enable this option only when necessary and store the
+file securely.
 
 ## Troubleshooting
 

@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Protocol-level tests for the dependency-free MCP dispatcher."""
 
 from __future__ import annotations
@@ -5,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -16,6 +20,7 @@ MVP_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MVP_ROOT / "src"))
 
 from dogwood_disambiguator.mcp_server import (  # noqa: E402
+    AUDIT_CONTENT_ENV,
     AUDIT_LOG_ENV,
     McpDispatcher,
     _append_audit_event,
@@ -30,11 +35,14 @@ EXAMPLE_ROOT = MVP_ROOT / "examples" / "refund-policy"
 
 class McpDispatcherTest(unittest.TestCase):
     def setUp(self) -> None:
-        service = DisambiguationService(FixtureModelClient())
+        service = DisambiguationService(
+            FixtureModelClient(),
+            decision_signing_key=b"t" * 32,
+        )
         self.dispatcher = McpDispatcher(service)
         self.schema = (EXAMPLE_ROOT / "schema.cedarschema").read_text()
 
-    def test_initialize_echoes_requested_protocol(self) -> None:
+    def test_initialize_accepts_supported_protocol(self) -> None:
         response = self.dispatcher.dispatch(
             {
                 "jsonrpc": "2.0",
@@ -48,6 +56,20 @@ class McpDispatcherTest(unittest.TestCase):
             response["result"]["protocolVersion"], "2025-11-25"
         )
         self.assertIn("tools", response["result"]["capabilities"])
+
+    def test_initialize_rejects_unsupported_protocol(self) -> None:
+        response = self.dispatcher.dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2099-01-01"},
+            }
+        )
+
+        self.assertEqual(
+            response["result"]["protocolVersion"], "2025-11-25"
+        )
 
     def test_notification_has_no_response(self) -> None:
         self.assertIsNone(
@@ -172,6 +194,10 @@ class McpDispatcherTest(unittest.TestCase):
             patch.object(sys, "stdin", standard_input),
             patch.object(sys, "stdout", standard_output),
             patch.object(sys, "stderr", io.StringIO()),
+            patch(
+                "dogwood_disambiguator.mcp_server.DisambiguationService",
+                return_value=self.dispatcher.service,
+            ),
             patch.object(
                 McpDispatcher,
                 "dispatch",
@@ -184,7 +210,7 @@ class McpDispatcherTest(unittest.TestCase):
         self.assertEqual(response["id"], 7)
         self.assertEqual(response["error"]["code"], -32603)
 
-    def test_audit_events_are_written_only_when_configured(self) -> None:
+    def test_audit_events_default_to_metadata_only(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "audit.jsonl"
             with patch.dict(os.environ, {AUDIT_LOG_ENV: str(path)}):
@@ -197,8 +223,72 @@ class McpDispatcherTest(unittest.TestCase):
             event = json.loads(path.read_text(encoding="utf-8"))
 
         self.assertEqual(event["direction"], "request")
-        self.assertEqual(event["message"]["method"], "tools/list")
+        self.assertEqual(event["method"], "tools/list")
+        self.assertEqual(event["content_mode"], "metadata")
+        self.assertNotIn("message", event)
         self.assertIsInstance(event["timestamp_unix"], float)
+
+    def test_full_audit_content_requires_explicit_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audit.jsonl"
+            with patch.dict(
+                os.environ,
+                {
+                    AUDIT_LOG_ENV: str(path),
+                    AUDIT_CONTENT_ENV: "full",
+                },
+            ):
+                _append_audit_event(
+                    {
+                        "direction": "request",
+                        "message": {
+                            "method": "tools/call",
+                            "params": {
+                                "name": "generate_clarification",
+                                "arguments": {"secret": "policy content"},
+                            },
+                        },
+                    }
+                )
+            event = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(event["content_mode"], "full")
+        self.assertEqual(
+            event["message"]["params"]["arguments"]["secret"],
+            "policy content",
+        )
+
+    def test_audit_log_file_permissions_are_owner_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audit.jsonl"
+            with patch.dict(os.environ, {AUDIT_LOG_ENV: str(path)}):
+                _append_audit_event(
+                    {
+                        "direction": "request",
+                        "message": {"method": "tools/list"},
+                    }
+                )
+            permissions = stat.S_IMODE(path.stat().st_mode)
+
+        self.assertEqual(permissions, 0o600)
+
+    def test_audit_log_rejects_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target.jsonl"
+            target.write_text("", encoding="utf-8")
+            path = Path(directory) / "audit.jsonl"
+            path.symlink_to(target)
+
+            with (
+                patch.dict(os.environ, {AUDIT_LOG_ENV: str(path)}),
+                self.assertRaisesRegex(OSError, "symlink"),
+            ):
+                _append_audit_event(
+                    {
+                        "direction": "request",
+                        "message": {"method": "tools/list"},
+                    }
+                )
 
 
 if __name__ == "__main__":

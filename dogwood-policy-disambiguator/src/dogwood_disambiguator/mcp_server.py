@@ -1,9 +1,13 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Dependency-free MCP server over newline-delimited JSON-RPC stdio."""
 
 from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -16,8 +20,10 @@ from .service import DisambiguationService
 SERVER_NAME = "dogwood-policy-disambiguator"
 SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2025-11-25"
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({DEFAULT_PROTOCOL_VERSION})
 MAX_MESSAGE_BYTES = 1024 * 1024
 AUDIT_LOG_ENV = "DOGWOOD_MCP_AUDIT_LOG"
+AUDIT_CONTENT_ENV = "DOGWOOD_MCP_AUDIT_CONTENT"
 
 
 CONTEXT_SCHEMA: dict[str, Any] = {
@@ -284,10 +290,13 @@ class McpDispatcher:
         if method == "initialize":
             params = message.get("params")
             protocol = DEFAULT_PROTOCOL_VERSION
-            if isinstance(params, dict) and isinstance(
-                params.get("protocolVersion"), str
-            ):
-                protocol = params["protocolVersion"]
+            if isinstance(params, dict):
+                requested_protocol = params.get("protocolVersion")
+                if (
+                    isinstance(requested_protocol, str)
+                    and requested_protocol in SUPPORTED_PROTOCOL_VERSIONS
+                ):
+                    protocol = requested_protocol
             return self._result(
                 request_id,
                 {
@@ -373,23 +382,86 @@ class McpDispatcher:
         }
 
 
+def _audit_metadata(event: dict[str, Any]) -> dict[str, Any]:
+    direction = event.get("direction")
+    message = event.get("message")
+    metadata: dict[str, Any] = {"direction": direction}
+    if isinstance(message, dict):
+        metadata["request_id"] = message.get("id")
+        method = message.get("method")
+        if isinstance(method, str):
+            metadata["method"] = method
+        params = message.get("params")
+        if method == "tools/call" and isinstance(params, dict):
+            tool_name = params.get("name")
+            if isinstance(tool_name, str):
+                metadata["tool_name"] = tool_name
+        if direction == "response":
+            if "error" in message:
+                metadata["outcome"] = "error"
+                error = message.get("error")
+                if isinstance(error, dict):
+                    metadata["error_code"] = error.get("code")
+            else:
+                metadata["outcome"] = "success"
+                result = message.get("result")
+                if isinstance(result, dict) and result.get("isError") is True:
+                    metadata["outcome"] = "tool_error"
+    else:
+        metadata["parse_status"] = "invalid"
+        request_id = event.get("request_id")
+        if request_id is not None:
+            metadata["request_id"] = request_id
+    return metadata
+
+
+def _write_secure_audit_record(path: Path, record: dict[str, Any]) -> None:
+    if not path.is_absolute():
+        raise OSError("audit log path must be absolute")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink():
+        raise OSError("audit log path must not be a symlink")
+
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        file_status = os.fstat(descriptor)
+        if not stat.S_ISREG(file_status.st_mode):
+            raise OSError("audit log path must be a regular file")
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as output:
+            descriptor = -1
+            output.write(
+                json.dumps(
+                    record,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+            output.write("\n")
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
 def _append_audit_event(event: dict[str, Any]) -> None:
-    """Append an MCP event without writing protocol noise to stdout."""
+    """Append a security-conscious MCP audit event."""
 
     raw_path = os.getenv(AUDIT_LOG_ENV, "").strip()
     if not raw_path:
         return
     path = Path(raw_path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    full_content = (
+        os.getenv(AUDIT_CONTENT_ENV, "").strip().lower() == "full"
+    )
     record = {
         "timestamp_unix": time.time(),
-        **event,
+        "content_mode": "full" if full_content else "metadata",
+        **(event if full_content else _audit_metadata(event)),
     }
-    with path.open("a", encoding="utf-8") as output:
-        output.write(
-            json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-        )
-        output.write("\n")
+    _write_secure_audit_record(path, record)
 
 
 def serve() -> None:

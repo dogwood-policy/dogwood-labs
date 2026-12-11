@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Validate the reference policies with the real Dogwood CLI when available."""
 
 from __future__ import annotations
@@ -23,6 +26,15 @@ class DogwoodExampleTest(unittest.TestCase):
             self.skipTest(
                 "Dogwood binary is unavailable; build it or set DOGWOOD_BIN"
             )
+
+        version = subprocess.run(
+            [str(dogwood_bin), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertEqual(version.stdout.strip(), "dogwood 1.0.0")
 
         manager = (
             EXAMPLE_ROOT / "dogwood-policies" / "manager-approval.dw"

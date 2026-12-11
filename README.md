@@ -1,3 +1,6 @@
+<!-- Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Dogwood Labs
 
 Dogwood Labs contains experimental tools and research prototypes for [Dogwood](https://github.com/dogwood-policy/dogwood), a governance language designed for AI agents and their tools.
@@ -85,7 +88,7 @@ The current prototype includes:
 - a local test backend and an Amazon Bedrock backend; and
 - setup instructions for Claude Code, Codex CLI, and Kiro CLI.
 
-See [Register the MCP server](dogwood-policy-disambiguator/README.md#4-register-the-mcp-server) and [Install the coding-agent skills](dogwood-policy-disambiguator/README.md#5-install-the-two-coding-agent-skills) for detailed instructions.
+See [Register the MCP server](dogwood-policy-disambiguator/README.md#4-register-the-mcp-server) and [Install the coding-agent skills](dogwood-policy-disambiguator/README.md#5-install-the-two-skills) for detailed instructions.
 
 ## Security and limitations
 
